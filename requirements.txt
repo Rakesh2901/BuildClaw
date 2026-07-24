@@ -18,3 +18,5 @@ matplotlib>=3.7.0
 # Backport of the stdlib 'audioop' module (removed in Python 3.13) that
 # Gradio's pydub dependency imports. Only installed on 3.13+.
 audioop-lts; python_version >= "3.13"
+streamlit>=1.30.0
+
