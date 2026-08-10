@@ -1,46 +1,23 @@
-# =============================================================================
-# Core UI & Web Framework
-# =============================================================================
 gradio==5.27.0
-
-# =============================================================================
-# Computer Vision & Deep Learning
-# =============================================================================
-ultralytics==8.3.170
+# huggingface_hub 1.0 removed HfFolder; keep below it for safety with the
+# rest of the stack.
+huggingface_hub<1.0
+ultralytics>=8.3.0
 onnxruntime>=1.17.0
 torch>=2.2.0
 torchvision>=0.17.0
-
-# TensorFlow 2.15 includes Keras 2.x, providing compatibility with the
-# legacy vehicle classification model (.h5) trained using Keras 2.3.
-# Recommended for Python 3.11 environments.
-tensorflow==2.15.0
-h5py
-
-# =============================================================================
-# Numerical Computing
-# =============================================================================
-# NumPy is pinned below 2.0 because TensorFlow 2.15 is not compatible
-# with the NumPy 2.x API.
+# TensorFlow 2.15 ships Keras 2.x, which loads the legacy .h5 vehicle
+# classifier (saved with keras 2.3) and runs on Python 3.11.
+tensorflow-cpu==2.15.0
+h5py>=3.10.0
+# Pin numpy < 2.0: TensorFlow 2.15 is not compatible with numpy 2.x.
 numpy>=1.26.0,<2.0
-
-# =============================================================================
-# Image Processing
-# =============================================================================
 pillow>=10.0.0
-opencv-python-headless>=4.9.0
-
-# =============================================================================
-# Configuration & Data Processing
-# =============================================================================
 pyyaml>=6.0
+opencv-python-headless>=4.9.0
+# Analytics charts + tables (also pulled in by ultralytics, pinned for clarity).
 pandas>=2.0.0
 matplotlib>=3.7.0
-
-# =============================================================================
-# Python Compatibility
-# =============================================================================
-# Backport of the deprecated standard library 'audioop' module.
-# Required only for Python 3.13+ because Gradio's pydub dependency
-# still imports this module.
+# Backport of the stdlib 'audioop' module (removed in Python 3.13) that
+# Gradio's pydub dependency imports. Only installed on 3.13+.
 audioop-lts; python_version >= "3.13"

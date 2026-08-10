@@ -1,61 +1,57 @@
 """
-Traffic Violation Detection — Streamlit Dashboard
-==================================================
+Traffic Violation Detection — Gradio Dashboard
+==============================================
 
-Run several traffic-violation models on an image or a video, either all
+Run several traffic-violation models on an **image or a video**, either all
 together or one model at a time. Every run produces an annotated image/video,
-a per-class summary, interactive analytics, and a downloadable CSV of detections.
+a per-class summary and a downloadable CSV of detections.
 
 Models:
     1. Helmet Violation Detection            (YOLOv11m)      -> models/helmet.pt
-    2. Driver Monitoring System (DMS)        (YOLOv8n)       -> models/driver.pt
+    2. Driver Monitoring System (DMS)        (YOLOv8n)       -> models/driver.onnx
     3. Illegal Parking Detection             (YOLOv11m/COCO) -> models/illegalpark.pt
     4. Traffic Signal & Sign Violations      (YOLOv8m)       -> models/stopwait.pt
     5. Vehicle Type Classification           (Keras CNN)     -> models/complete_model_model.h5
+
+The YOLO weights (.pt / .onnx) load through Ultralytics' ``YOLO`` loader. The
+vehicle classifier is a 224×224 Keras CNN loaded with TensorFlow; instead of
+boxes it labels the whole frame with its most likely vehicle type.
 """
 
 from __future__ import annotations
 
 import csv
-import io
 import os
 import tempfile
 import uuid
 from pathlib import Path
 
 import cv2
+import gradio as gr
 import numpy as np
 import pandas as pd
-import streamlit as st
 import yaml
 from ultralytics import YOLO
 
 import matplotlib
-matplotlib.use("Agg")  # headless backend for server environments
+matplotlib.use("Agg")  # headless backend for Spaces
 import matplotlib.pyplot as plt
 
 # --------------------------------------------------------------------------- #
-#                          Page Configuration
-# --------------------------------------------------------------------------- #
-st.set_page_config(
-    page_title="Traffic Violation Detection",
-    page_icon="assets/logo.png",
-    layout="wide",
-    initial_sidebar_state="collapsed",
-)
-
-# --------------------------------------------------------------------------- #
-#                          Configuration
+# Configuration
 # --------------------------------------------------------------------------- #
 BASE_DIR = Path(__file__).resolve().parent
 MODELS_DIR = BASE_DIR / "models"
 CONFIGS_DIR = BASE_DIR / "configs"
 
 DEFAULT_CONF = 0.25
+# Cap processed video frames so CPU Spaces don't time out.
 MAX_VIDEO_FRAMES = 200
 
 FONT = cv2.FONT_HERSHEY_SIMPLEX
 
+# 15 vehicle classes the CNN was trained on (alphabetical — matches the
+# training generator's class order; see notebooks/classification_vehicle).
 VEHICLE_LABELS = [
     "Ambulance", "Bicycle", "Boat", "Bus", "Car", "Helicopter", "Limousine",
     "Motorcycle", "PickUp", "Segway", "Snowmobile", "Tank", "Taxi", "Truck",
@@ -86,7 +82,7 @@ MODELS: list[dict] = [
         "name": "Driver Monitoring System (DMS)",
         "type": "detect",
         "weights": MODELS_DIR / "driver.pt",
-        "config": None,
+        "config": None,  # use the .pt's embedded class names
         "framework": "YOLOv8",
         "short": "DMS",
         "color": (255, 120, 0),
@@ -103,8 +99,8 @@ MODELS: list[dict] = [
         "id": "illegalpark",
         "name": "Illegal Parking Detection",
         "type": "parking",
-        "weights": MODELS_DIR / "illegalpark.pt",
-        "vehicle_weights": "yolo11m.pt",
+        "weights": MODELS_DIR / "illegalpark.pt",   # legal parking-spot detector
+        "vehicle_weights": "yolo11m.pt",             # COCO vehicle detector (auto-download)
         "config": None,
         "framework": "Dual-YOLO · spots + vehicles",
         "short": "PARK",
@@ -166,11 +162,9 @@ MODELS: list[dict] = [
     },
 ]
 
-MODEL_BY_ID = {spec["id"]: spec for spec in MODELS}
-
 
 # --------------------------------------------------------------------------- #
-#                                  Loading
+# Loading
 # --------------------------------------------------------------------------- #
 def _is_real_weights(path: Path) -> bool:
     if not path.exists() or not path.is_file() or path.stat().st_size < 1024:
@@ -200,20 +194,39 @@ def _names_from_config(config_path) -> dict | None:
 
 def _load_classifier(path: Path):
     """Load the Keras .h5 vehicle classifier (TensorFlow imported lazily)."""
-    import tensorflow as tf
+    import tensorflow as tf  # heavy import — only when a classifier is present
+
     return tf.keras.models.load_model(str(path), compile=False)
 
 
-@st.cache_resource(show_spinner="Loading detection models into memory...")
 def load_models() -> dict[str, dict]:
-    """Build a lightweight registry; models are loaded lazily on first use."""
     registry: dict[str, dict] = {}
     for spec in MODELS:
         entry = dict(spec)
-        entry.update(model=None, vehicle_model=None, loaded=False,
-                     status="ready (lazy)", names={})
+        entry.update(model=None, loaded=False, status="", names={})
         if not _is_real_weights(spec["weights"]):
             entry["status"] = "weights not found"
+            print(f"[skip] {spec['name']}: {spec['weights'].name} not available.")
+            registry[spec["id"]] = entry
+            continue
+        try:
+            if spec.get("type") == "classify":
+                entry["model"] = _load_classifier(spec["weights"])
+                entry["names"] = {i: n for i, n in enumerate(spec["labels"])}
+            elif spec.get("type") == "parking":
+                # Two YOLO models: legal-spot detector + COCO vehicle detector.
+                entry["model"] = YOLO(str(spec["weights"]))
+                entry["vehicle_model"] = YOLO(spec["vehicle_weights"])
+            else:
+                model = YOLO(str(spec["weights"]))
+                entry["model"] = model
+                entry["names"] = _names_from_config(spec["config"]) or model.names
+            entry["loaded"] = True
+            entry["status"] = "loaded"
+            print(f"[ok]   {spec['name']}: loaded ({spec['weights'].name}).")
+        except Exception as exc:  # noqa: BLE001
+            entry["status"] = f"failed to load: {exc}"
+            print(f"[fail] {spec['name']}: {exc}")
         registry[spec["id"]] = entry
     return registry
 
@@ -222,54 +235,8 @@ REGISTRY = load_models()
 CSV_HEADERS = ["source", "model", "class", "confidence", "x1", "y1", "x2", "y2"]
 
 
-@st.cache_resource(show_spinner=False)
-def _load_model_bundle(model_id: str) -> dict:
-    """Load a single model bundle and cache it across Streamlit reruns."""
-    spec = MODEL_BY_ID[model_id]
-    if not _is_real_weights(spec["weights"]):
-        raise FileNotFoundError(f"Weights not found for {model_id}")
-
-    entry = dict(spec)
-    entry.update(model=None, vehicle_model=None, loaded=False,
-                 status="", names={})
-
-    if spec.get("type") == "classify":
-        entry["model"] = _load_classifier(spec["weights"])
-        entry["names"] = {i: n for i, n in enumerate(spec["labels"])}
-    elif spec.get("type") == "parking":
-        entry["model"] = YOLO(str(spec["weights"]))
-        entry["vehicle_model"] = YOLO(spec["vehicle_weights"])
-    else:
-        model = YOLO(str(spec["weights"]))
-        entry["model"] = model
-        entry["names"] = _names_from_config(spec["config"]) or model.names
-
-    entry["loaded"] = True
-    entry["status"] = "loaded"
-    return entry
-
-
-def _ensure_model_loaded(model_id: str) -> dict:
-    """Return a registry entry, loading the model only when needed."""
-    entry = REGISTRY[model_id]
-    if entry.get("loaded") or entry.get("status") == "weights not found":
-        return entry
-
-    try:
-        bundle = _load_model_bundle(model_id)
-        entry.update(bundle)
-        entry["loaded"] = True
-        entry["status"] = "loaded"
-        loaded_ids = set(st.session_state.get("_lazy_loaded_models", set()))
-        loaded_ids.add(model_id)
-        st.session_state["_lazy_loaded_models"] = loaded_ids
-    except Exception as exc:  # noqa: BLE001
-        entry["status"] = f"failed to load: {exc}"
-    return entry
-
-
 # --------------------------------------------------------------------------- #
-#                           Drawing + Inference
+# Drawing + inference
 # --------------------------------------------------------------------------- #
 def _draw(image, x1, y1, x2, y2, label, color_rgb):
     cv2.rectangle(image, (x1, y1), (x2, y2), color_rgb, 2)
@@ -281,6 +248,7 @@ def _draw(image, x1, y1, x2, y2, label, color_rgb):
 
 
 def _draw_banner(image, text, color_rgb, slot=0):
+    """Draw a filled label banner near the top-left (for classifier output)."""
     (tw, th), _ = cv2.getTextSize(text, FONT, 0.7, 2)
     y0 = 8 + slot * (th + 16)
     cv2.rectangle(image, (8, y0), (8 + tw + 14, y0 + th + 14), color_rgb, -1)
@@ -313,6 +281,7 @@ def _run_detector(entry, img_rgb, conf, canvas, source, tag_model):
 
 
 def _run_classifier(entry, img_rgb, conf, canvas, source, tag_model):
+    """Whole-image vehicle classification → a label banner + one CSV row."""
     model = entry["model"]
     labels = entry["labels"]
     x = cv2.resize(np.asarray(img_rgb), (224, 224)).astype("float32") / 255.0
@@ -327,6 +296,7 @@ def _run_classifier(entry, img_rgb, conf, canvas, source, tag_model):
     return [[source, entry["name"], cname, round(p, 4), 0, 0, 0, 0]]
 
 
+# Parking-compliance settings (mirror the original dual-YOLO script).
 PARK_SPOT_CONF = 0.4
 PARK_VEHICLE_CONF = 0.35
 PARK_MARGIN = 15
@@ -334,9 +304,10 @@ VEHICLE_CLASSES = {2: "Car", 3: "Motorcycle", 5: "Bus", 7: "Truck"}
 
 
 def _run_parking(entry, img_rgb, conf, canvas, source, tag_model):
+    """Dual-YOLO parking compliance: shade legal zones, judge each vehicle."""
     spot_model = entry["model"]
     vehicle_model = entry["vehicle_model"]
-    bgr = np.asarray(img_rgb)[..., ::-1]
+    bgr = np.asarray(img_rgb)[..., ::-1]  # Ultralytics expects BGR for ndarrays
     rows = []
 
     spot_res = spot_model.predict(source=bgr, conf=PARK_SPOT_CONF, verbose=False)
@@ -344,6 +315,7 @@ def _run_parking(entry, img_rgb, conf, canvas, source, tag_model):
     legal_spots = (sb.xyxy.cpu().numpy() if sb is not None and len(sb)
                    else np.empty((0, 4)))
 
+    # Shade the legal parking zones translucent green.
     if len(legal_spots):
         overlay = canvas.copy()
         for sx1, sy1, sx2, sy2 in legal_spots:
@@ -351,7 +323,8 @@ def _run_parking(entry, img_rgb, conf, canvas, source, tag_model):
                           (0, 255, 0), -1)
         cv2.addWeighted(overlay, 0.2, canvas, 0.8, 0, canvas)
 
-    veh_res = vehicle_model.predict(source=bgr, conf=PARK_VEHICLE_CONF, verbose=False)
+    veh_res = vehicle_model.predict(source=bgr, conf=PARK_VEHICLE_CONF,
+                                    verbose=False)
     for v in veh_res[0].boxes:
         cls_id = int(v.cls[0].item())
         if cls_id not in VEHICLE_CLASSES:
@@ -402,13 +375,8 @@ def _annotate_image(models, img_rgb, conf, source):
     return canvas, rows
 
 
-def _process_video(models, video_bytes: bytes, conf: float):
-    """Process video bytes using temp file and return annotated video bytes."""
-    with tempfile.NamedTemporaryFile(suffix=".mp4", delete=False) as temp_in:
-        temp_in.write(video_bytes)
-        temp_in_path = temp_in.name
-
-    cap = cv2.VideoCapture(temp_in_path)
+def _process_video(models, video_path, conf):
+    cap = cv2.VideoCapture(video_path)
     fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
     w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)) or 640
     h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)) or 480
@@ -418,7 +386,7 @@ def _process_video(models, video_bytes: bytes, conf: float):
     out_dir = tempfile.mkdtemp(prefix="tv_")
     out_path = os.path.join(out_dir, "annotated.mp4")
     out_fps = max(1.0, fps / stride)
-    writer = cv2.VideoWriter(out_path, cv2.VideoWriter_fourcc(*"mp4v"), # type: ignore
+    writer = cv2.VideoWriter(out_path, cv2.VideoWriter_fourcc(*"mp4v"),
                              out_fps, (w, h))
     rows = []
     idx = processed = 0
@@ -439,27 +407,17 @@ def _process_video(models, video_bytes: bytes, conf: float):
         idx += 1
     cap.release()
     writer.release()
-
-    with open(out_path, "rb") as f:
-        annotated_bytes = f.read()
-
-    # Clean up temporary files
-    try:
-        os.remove(temp_in_path)
-        os.remove(out_path)
-        os.rmdir(out_dir)
-    except OSError:
-        pass
-
-    return annotated_bytes, rows, processed
+    return out_path, rows, processed
 
 
-def _csv_bytes(rows: list) -> bytes:
-    output = io.StringIO()
-    writer = csv.writer(output)
-    writer.writerow(CSV_HEADERS)
-    writer.writerows(rows)
-    return output.getvalue().encode("utf-8")
+def _write_csv(rows, tag):
+    out_dir = tempfile.mkdtemp(prefix="tv_")
+    path = os.path.join(out_dir, f"detections_{tag}.csv")
+    with open(path, "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(CSV_HEADERS)
+        w.writerows(rows)
+    return path
 
 
 def _summary(models, rows, is_video, processed=0):
@@ -487,6 +445,7 @@ def _summary(models, rows, is_video, processed=0):
     return "\n".join(lines)
 
 
+# Words that mark a detected class as an actual violation / risk event.
 VIOLATION_HINTS = ("violation", "without", "no-helmet", "nohelmet", "red",
                    "wrong", "phone", "cigarette", "closed")
 CHART_COLORS = ["#22d3ee", "#818cf8", "#f472b6", "#34d399", "#fbbf24",
@@ -499,6 +458,7 @@ def _is_violation(label: str) -> bool:
 
 
 def _analytics(rows, is_video, processed=0):
+    """Return (matplotlib Figure, insights-markdown) from detection rows."""
     if not rows:
         return None, "_Run a detection to see analytics here._"
 
@@ -519,13 +479,13 @@ def _analytics(rows, is_video, processed=0):
         for s in ax.spines.values():
             s.set_color("#475569")
 
-    # 1) Detections per class
+    # 1) detections per class (top 10)
     cls_counts = df["class"].value_counts().head(10)[::-1]
     axes[0].barh(cls_counts.index.astype(str), cls_counts.values,
                  color=CHART_COLORS[0])
     axes[0].set_title("Detections by class", color="#e2e8f0", fontsize=11)
 
-    # 2) Detections per model
+    # 2) detections per model
     mdl_counts = df["model"].value_counts()
     short = [m.split("(")[0].strip()[:14] for m in mdl_counts.index]
     axes[1].bar(short, mdl_counts.values,
@@ -533,7 +493,7 @@ def _analytics(rows, is_video, processed=0):
     axes[1].set_title("Detections by model", color="#e2e8f0", fontsize=11)
     axes[1].tick_params(axis="x", rotation=30)
 
-    # 3) Video trend / Image distribution
+    # 3) video -> per-frame trend; image -> confidence distribution
     if is_video:
         df["frame"] = (df["source"].str.replace("frame_", "", regex=False)
                        .astype(int))
@@ -562,221 +522,157 @@ def _analytics(rows, is_video, processed=0):
     return fig, md
 
 
+def make_handler(model_ids):
+    loaded = [REGISTRY[m] for m in model_ids if REGISTRY[m]["loaded"]]
+
+    def handler(image, video, conf):
+        tag = "_".join(model_ids) + "_" + uuid.uuid4().hex[:6]
+        if not loaded:
+            return (None, None, "🔴 No models loaded for this section.",
+                    [], None, "", None)
+        if image is None and video is None:
+            return (None, None, "⚠️ Upload an **image** or a **video** first.",
+                    [], None, "", None)
+
+        if image is not None:
+            canvas, rows = _annotate_image(loaded, np.asarray(image), conf, "image")
+            summary = _summary(loaded, rows, is_video=False)
+            table = [[r[1], r[2], f"{r[3] * 100:.1f}%"] for r in rows]
+            fig, insights = _analytics(rows, is_video=False)
+            return (canvas, None, summary, table, _write_csv(rows, tag),
+                    insights, fig)
+
+        out_path, rows, processed = _process_video(loaded, video, conf)
+        summary = _summary(loaded, rows, is_video=True, processed=processed)
+        table = [[r[1], r[2], f"{r[3] * 100:.1f}%"] for r in rows]
+        fig, insights = _analytics(rows, is_video=True, processed=processed)
+        return (None, out_path, summary, table, _write_csv(rows, tag),
+                insights, fig)
+
+    return handler
+
+
 # --------------------------------------------------------------------------- #
-#                          Streamlit UI Builders
+# UI
 # --------------------------------------------------------------------------- #
-st.markdown(
-    """
-    <style>
-    .hero {
-        text-align: center;
-        padding: 24px 16px 18px;
-        margin-bottom: 16px;
-        border-radius: 14px;
-        background: linear-gradient(135deg, #0e7490 0%, #4338ca 100%);
-        color: #f8fafc;
-    }
-    .hero h1 { font-size: 2.2rem; margin: 0 0 6px; font-weight: 700; color: #ffffff; }
-    .hero p { opacity: .92; margin: 0; font-size: 1.04rem; }
-    .statusbar { text-align: center; margin: 8px 0 18px; color: #cbd5e1; }
-    </style>
-    <div class="hero">
-        <h1>🚦 Traffic Violation Detection</h1>
-        <p>Helmet · Driver Monitoring · Illegal Parking · Signal &amp; Sign ·
-        Vehicle Type — on images &amp; video, with analytics and CSV export.
-        Powered by YOLOv8 / YOLOv11 and a Keras CNN.</p>
-    </div>
-    """,
-    unsafe_allow_html=True,
+THEME = gr.themes.Soft(
+    primary_hue="cyan", secondary_hue="indigo", neutral_hue="slate",
 )
 
-loaded_ids = sorted(st.session_state.get("_lazy_loaded_models", set()))
-n_loaded = len(loaded_ids)
-status_str = " · ".join(
-    f"{'🟢' if m['id'] in loaded_ids else '⚪'} {m['name']}"
-    for m in MODELS
-)
-st.markdown(
-    f"<div class='statusbar'><b>{n_loaded}/{len(MODELS)} models cached this session</b> &nbsp;·&nbsp; {status_str}</div>",
-    unsafe_allow_html=True,
-)
+CSS = """
+.gradio-container { max-width: 1200px !important; }
+#hero {
+  text-align:center; padding: 30px 18px 22px; margin-bottom: 6px;
+  border-radius: 16px;
+  background: linear-gradient(135deg, #0e7490 0%, #4338ca 100%);
+  color: #f8fafc;
+}
+#hero h1 { font-size: 2.2rem; margin: 0 0 6px; font-weight: 700; }
+#hero p { opacity: .92; margin: 0; font-size: 1.04rem; }
+#statusbar { text-align:center; margin: 10px 0 14px; opacity: .9; }
+.panel-card { border-radius: 14px; padding: 6px 4px; }
+.det-table table { font-size: 0.9rem; }
+.gr-accordion { border-radius: 12px; }
+button.primary, .primary button { font-weight: 600 !important; }
+footer { visibility: hidden; }
+"""
 
 
-def render_panel(model_ids: list[str], key_prefix: str):
-    """Render an upload, inference, and results panel in Streamlit."""
-    available_models = [REGISTRY[m] for m in model_ids]
-    unavailable = [entry for entry in available_models
-                   if entry.get("status") == "weights not found"]
+def build_panel(model_ids):
+    """Create the upload/inference widgets, results tabs and run wiring."""
+    with gr.Row():
+        with gr.Column(scale=4, elem_classes=["panel-card"]):
+            gr.Markdown("#### 1 · Input")
+            img_in = gr.Image(label="🖼️ Upload image", type="numpy", height=240)
+            vid_in = gr.Video(label="🎬 …or upload video")
+            conf = gr.Slider(0.1, 1.0, value=DEFAULT_CONF, step=0.05,
+                             label="Confidence threshold")
+            btn = gr.Button("🔍 Run detection", variant="primary", size="lg")
+        with gr.Column(scale=6, elem_classes=["panel-card"]):
+            gr.Markdown("#### 2 · Results")
+            with gr.Tabs():
+                with gr.Tab("🖼️ Annotated"):
+                    img_out = gr.Image(label="Annotated result", height=340)
+                    vid_out = gr.Video(label="Annotated video")
+                with gr.Tab("📊 Summary"):
+                    summary = gr.Markdown("Upload an image or video and click "
+                                          "**Run detection**.")
+                    table = gr.Dataframe(
+                        headers=["Model", "Class", "Confidence"],
+                        datatype=["str", "str", "str"],
+                        label="Detections", wrap=True,
+                        elem_classes=["det-table"])
+                with gr.Tab("📈 Analytics"):
+                    insights = gr.Markdown("_Run a detection to see analytics._")
+                    chart = gr.Plot(label="Detection analytics")
+                with gr.Tab("⬇️ Export"):
+                    csv_out = gr.File(label="Download detections (CSV)")
+    btn.click(make_handler(model_ids), [img_in, vid_in, conf],
+              [img_out, vid_out, summary, table, csv_out, insights, chart])
 
-    col_in, col_out = st.columns([4, 6])
 
-    with col_in:
-        st.subheader("1 · Input")
-        uploaded_file = st.file_uploader(
-            "Upload image or video",
-            type=["jpg", "jpeg", "png", "mp4", "avi", "mov"],
-            key=f"{key_prefix}_uploader",
-        )
-        conf_val = st.slider(
-            "Confidence threshold",
-            min_value=0.1,
-            max_value=1.0,
-            value=DEFAULT_CONF,
-            step=0.05,
-            key=f"{key_prefix}_conf",
-        )
-        run_clicked = st.button("🔍 Run detection", type="primary", key=f"{key_prefix}_btn", use_container_width=True)
+with gr.Blocks(theme=THEME, css=CSS, title="Traffic Violation Detection") as demo:
+    gr.HTML(
+        "<div id='hero'><h1>🚦 Traffic Violation Detection</h1>"
+        "<p>Helmet · Driver Monitoring · Illegal Parking · Signal &amp; Sign · "
+        "Vehicle Type — on images &amp; video, with analytics and CSV export. "
+        "Powered by YOLOv8 / YOLOv11 and a Keras CNN.</p></div>"
+    )
 
-    with col_out:
-        st.subheader("2 · Results")
-        tab_anno, tab_sum, tab_chart, tab_csv = st.tabs(["🖼️ Annotated", "📊 Summary", "📈 Analytics", "⬇️ Export"])
+    loaded_ids = [m["id"] for m in MODELS if REGISTRY[m["id"]]["loaded"]]
+    n_loaded = len(loaded_ids)
+    status = " · ".join(
+        f"{'🟢' if REGISTRY[m['id']]['loaded'] else '⚪'} {m['name']}"
+        for m in MODELS
+    )
+    gr.Markdown(f"<div id='statusbar'><b>{n_loaded}/{len(MODELS)} models "
+                f"loaded</b> &nbsp;·&nbsp; {status}</div>")
 
-        if unavailable:
-            st.warning(
-                "Unavailable models in this section: "
-                + "; ".join(f"{entry['name']} ({entry['status']})" for entry in unavailable)
+    with gr.Tabs():
+        # ---- Tab 1: all models together --------------------------------- #
+        with gr.Tab("🔀 Run All Models"):
+            gr.Markdown(
+                "Runs **every loaded model** on one image or video and overlays "
+                "all results together. Detectors draw boxes in their own colour "
+                "with a short prefix (HEL / DMS / PARK / SIGN); the vehicle "
+                "classifier (VEH) adds a label banner. One combined CSV is "
+                "produced for download."
             )
+            build_panel(loaded_ids)
 
-        if run_clicked:
-            if uploaded_file is None:
-                st.warning("⚠️ Upload an **image** or a **video** first.")
-                return
-
-            is_video = uploaded_file.name.lower().endswith((".mp4", ".avi", ".mov"))
-            file_bytes = uploaded_file.read()
-
-            loaded_models = []
-            load_errors = []
-            for model_id in model_ids:
-                entry = _ensure_model_loaded(model_id)
-                if entry.get("loaded"):
-                    loaded_models.append(entry)
-                else:
-                    load_errors.append(entry)
-
-            if load_errors:
-                st.warning(
-                    "Some models could not be loaded: "
-                    + "; ".join(f"{entry['name']} ({entry['status']})" for entry in load_errors)
-                )
-
-            if not loaded_models:
-                st.error("🔴 No models loaded for this section.")
-                return
-
-            with st.spinner("Processing detection..."):
-                if not is_video:
-                    # Image processing
-                    file_array = np.frombuffer(file_bytes, np.uint8)
-                    img_bgr = cv2.imdecode(file_array, cv2.IMREAD_COLOR)
-                    img_rgb = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB)
-
-                    canvas, rows = _annotate_image(loaded_models, img_rgb, conf_val, "image")
-                    summary_md = _summary(loaded_models, rows, is_video=False)
-                    fig, insights_md = _analytics(rows, is_video=False)
-                    csv_data = _csv_bytes(rows)
-
-                    with tab_anno:
-                        st.image(canvas, caption="Annotated Result", use_container_width=True)
-                    with tab_sum:
-                        st.markdown(summary_md)
-                        if rows:
-                            table_df = pd.DataFrame(
-                                [[r[1], r[2], f"{r[3] * 100:.1f}%"] for r in rows],
-                                columns=["Model", "Class", "Confidence"],
-                            )
-                            st.dataframe(table_df, use_container_width=True)
-                    with tab_chart:
-                        st.markdown(insights_md)
-                        if fig:
-                            st.pyplot(fig)
-                    with tab_csv:
-                        st.download_button(
-                            label="⬇️ Download Detections (CSV)",
-                            data=csv_data,
-                            file_name=f"detections_{key_prefix}.csv",
-                            mime="text/csv",
-                            use_container_width=True,
+        # ---- Tab 2: individual models ----------------------------------- #
+        with gr.Tab("🎯 Individual Models"):
+            gr.Markdown(
+                "Each model has its own description, upload and results below — "
+                "no dropdowns, just open a section and run it."
+            )
+            for i, spec in enumerate(MODELS):
+                entry = REGISTRY[spec["id"]]
+                title = f"{spec['name']}  ·  {spec['framework']}"
+                if not entry["loaded"]:
+                    title += "  (not loaded)"
+                with gr.Accordion(title, open=(i == 0)):
+                    gr.Markdown(spec["details"])
+                    if entry["loaded"]:
+                        build_panel([spec["id"]])
+                    else:
+                        gr.Markdown(
+                            f"🔴 Weights `{Path(spec['weights']).name}` are not "
+                            f"available ({entry['status']}). Add them to `models/` "
+                            f"and restart."
                         )
-                else:
-                    # Video processing
-                    annotated_video_bytes, rows, processed = _process_video(loaded_models, file_bytes, conf_val)
-                    summary_md = _summary(loaded_models, rows, is_video=True, processed=processed)
-                    fig, insights_md = _analytics(rows, is_video=True, processed=processed)
-                    csv_data = _csv_bytes(rows)
 
-                    with tab_anno:
-                        st.video(annotated_video_bytes)
-                    with tab_sum:
-                        st.markdown(summary_md)
-                        if rows:
-                            table_df = pd.DataFrame(
-                                [[r[1], r[2], f"{r[3] * 100:.1f}%"] for r in rows],
-                                columns=["Model", "Class", "Confidence"],
-                            )
-                            st.dataframe(table_df, use_container_width=True)
-                    with tab_chart:
-                        st.markdown(insights_md)
-                        if fig:
-                            st.pyplot(fig)
-                    with tab_csv:
-                        st.download_button(
-                            label="⬇️ Download Detections (CSV)",
-                            data=csv_data,
-                            file_name=f"detections_{key_prefix}.csv",
-                            mime="text/csv",
-                            use_container_width=True,
-                        )
-        else:
-            with tab_anno:
-                st.info("Upload media and click **Run detection**.")
-            with tab_sum:
-                st.info("Results summary will appear here after running detection.")
-            with tab_chart:
-                st.info("Analytics charts will appear here after running detection.")
-            with tab_csv:
-                st.info("CSV export will be available after running detection.")
-
-
-# Main UI Tabs
-main_tab1, main_tab2 = st.tabs(["🔀 Run All Models", "🎯 Individual Models"])
-
-with main_tab1:
-    st.markdown(
-        "Runs **every loaded model** on one image or video and overlays "
-        "all results together. Detectors draw boxes in their own color "
-        "with a short prefix (HEL / DMS / PARK / SIGN); the vehicle "
-        "classifier (VEH) adds a label banner. One combined CSV is "
-        "produced for download."
+    gr.Markdown(
+        "<sub>Tip: video is processed frame-by-frame (sampled, up to "
+        f"{MAX_VIDEO_FRAMES} frames) to stay responsive. Every run offers a "
+        "downloadable CSV of all detections.</sub>"
     )
-    render_panel([m["id"] for m in MODELS], key_prefix="all_models")
 
-with main_tab2:
-    st.markdown(
-        "Each model has its own description, upload and results below — "
-        "open an expander section and run it independently."
+
+if __name__ == "__main__":
+    demo.launch(
+        server_name=os.getenv("GRADIO_SERVER_NAME", "0.0.0.0"),
+        server_port=int(os.getenv("GRADIO_SERVER_PORT", "7860")),
+        show_error=True,
+        ssr_mode=False,  # disable experimental SSR (serves a stale UI on Spaces)
     )
-    for i, spec in enumerate(MODELS):
-        entry = REGISTRY[spec["id"]]
-        title = f"{spec['name']}  ·  {spec['framework']}"
-        if entry["status"] == "weights not found":
-            title += "  (unavailable)"
-        else:
-            title += "  (lazy load)"
-
-        with st.expander(title, expanded=(i == 0)):
-            st.markdown(spec["details"])
-            if entry["status"] == "weights not found":
-                st.error(
-                    f"🔴 Weights `{Path(spec['weights']).name}` are not "
-                    f"available ({entry['status']}). Add them to `models/` "
-                    f"and restart."
-                )
-            else:
-                render_panel([spec["id"]], key_prefix=f"indiv_{spec['id']}")
-
-st.caption(
-    "Tip: video is processed frame-by-frame (sampled, up to "
-    f"{MAX_VIDEO_FRAMES} frames) to stay responsive. Every run offers a "
-    "downloadable CSV of all detections."
-)
