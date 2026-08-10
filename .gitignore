@@ -10,6 +10,7 @@ flagged/
 *.log
 .DS_Store
 .ipynb_checkpoints/
+.devcontainer
 
 # Auto-downloaded by Ultralytics at runtime
 yolo11m.pt
