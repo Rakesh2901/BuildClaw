@@ -105,14 +105,14 @@ git lfs pull
 #### Windows
 
 ```powershell
-python -m venv .venv
+py -3.11 -m venv .venv
 .venv\Scripts\activate
 ```
 
 #### Linux / macOS
 
 ```bash
-python3 -m venv .venv
+py -3.11 -m venv .venv
 source .venv/bin/activate
 ```
 
