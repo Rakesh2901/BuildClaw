@@ -33,6 +33,16 @@ import pandas as pd
 import yaml
 from ultralytics import YOLO
 
+try:
+    import spaces
+except ImportError:  # pragma: no cover - optional HF Spaces dependency
+    class _SpacesStub:
+        @staticmethod
+        def GPU(func):
+            return func
+
+    spaces = _SpacesStub()
+
 import matplotlib
 matplotlib.use("Agg")  # headless backend for Spaces
 import matplotlib.pyplot as plt
@@ -525,6 +535,7 @@ def _analytics(rows, is_video, processed=0):
 def make_handler(model_ids):
     loaded = [REGISTRY[m] for m in model_ids if REGISTRY[m]["loaded"]]
 
+    @spaces.GPU
     def handler(image, video, conf):
         tag = "_".join(model_ids) + "_" + uuid.uuid4().hex[:6]
         if not loaded:
