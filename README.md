@@ -82,6 +82,7 @@ git clone https://github.com/Rakesh2901/Traffic-Violation-Detection-Systems.git
 cd traffic-violation
 git lfs pull            # ensure weights are real files, not LFS pointers
 
+```
 ### 2. Create and Activate a Virtual Environment
 
 #### Windows
