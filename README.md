@@ -1,15 +1,3 @@
----
-title: Traffic Violation Detection
-emoji: 🚦
-colorFrom: blue
-colorTo: indigo
-sdk: gradio
-sdk_version: 5.27.0
-app_file: app.py
-python_version: "3.11"
-pinned: false
----
-
 # 🚦 Traffic Violation Detection Dashboard
 
 A Gradio dashboard that runs several traffic-violation models on **images and
@@ -90,16 +78,34 @@ class `names`. The model then appears in both tabs automatically.
 ```bash
 # 1. Clone with Git LFS so the weights download as real files
 git lfs install
-git clone <your-repo-url>
+git clone https://github.com/Rakesh2901/Traffic-Violation-Detection-Systems.git
 cd traffic-violation
 git lfs pull            # ensure weights are real files, not LFS pointers
 
-# 2. Environment + dependencies
-python -m venv .venv
-source .venv/bin/activate          # Windows: .venv\Scripts\activate
-pip install -r requirements.txt
+### 2. Create and Activate a Virtual Environment
 
-# 3. Launch
+#### Windows
+
+```powershell
+py -3.11 -m venv .venv
+.venv\Scripts\activate
+```
+
+#### Linux / macOS
+
+```bash
+py -3.11 -m venv .venv
+source .venv/bin/activate
+```
+### 4. Install Dependencies
+
+```bash
+pip install -r requirements.txt
+```
+
+### 5. Launch the Application
+
+```bash
 python app.py
 ```
 
@@ -107,40 +113,3 @@ Open the printed URL (default http://localhost:7860).
 
 > If a model shows `(not loaded)`, its weights file is missing or is an
 > un-pulled Git LFS pointer — run `git lfs pull` and restart.
-
-## Deploy to Hugging Face Spaces
-
-Weights are large, so they must go through Git LFS — **Spaces rejects non-LFS
-files over 10 MB**. The four YOLO weights are already LFS-tracked. The 27 MB
-vehicle classifier (`complete_model_model.h5`) is committed as a regular git
-blob here, so **before pushing to a Space you must migrate it into LFS**:
-
-```bash
-# 0. (Once) install the HF CLI and log in with a write token
-pip install huggingface_hub
-huggingface-cli login
-
-# 1. Create a Gradio Space at hf.co/new-space and add it as a remote
-git remote add space https://huggingface.co/spaces/<username>/traffic-violation
-
-# 2. Track *.h5 with LFS and rewrite the .h5 blob into an LFS object
-git lfs install
-git lfs track "*.pt" "*.onnx" "*.h5"
-git lfs migrate import --include="*.h5" --everything
-git add .gitattributes
-
-# 3. Push to the Space (LFS objects upload automatically)
-git push space <your-branch>:main
-```
-
-The Space rebuilds from the `README.md` front-matter (`sdk: gradio`,
-`app_file: app.py`, `python_version: "3.11"`) and `requirements.txt`.
-
-### Notes for Spaces
-- `python_version: "3.11"` is pinned because the stdlib `audioop` module
-  (used transitively by Gradio) was removed in 3.13.
-- `tensorflow-cpu==2.15.0` ships Keras 2.x, which loads the legacy `.h5`
-  classifier; `numpy` is pinned `<2.0` for TensorFlow compatibility.
-- Confirm weights are LFS-tracked before pushing — `git lfs ls-files` should
-  list every `.pt` / `.onnx` / `.h5`.
-- Free CPU Spaces are fine; pick a GPU Space for faster video processing.
