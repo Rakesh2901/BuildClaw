@@ -11,4 +11,4 @@ pinned: false
 ---
 
 # TVDS Deployment
-Running legacy Keras models on Python 3.11.
+Running legacy Keras and TensorFlow 2.15.0 configurations on Python 3.11.
