@@ -1,0 +1,11 @@
+# # Track large model weights with Git LFS (required for Hugging Face Spaces).
+# *.pt   filter=lfs diff=lfs merge=lfs -text
+# *.pth  filter=lfs diff=lfs merge=lfs -text
+# *.onnx filter=lfs diff=lfs merge=lfs -text
+# *.engine filter=lfs diff=lfs merge=lfs -text
+*.pt filter=lfs diff=lfs merge=lfs -text
+*.h5 filter=lfs diff=lfs merge=lfs -text
+models/*.pt filter=lfs diff=lfs merge=lfs -text
+models/*.h5 filter=lfs diff=lfs merge=lfs -text
+models/* filter=lfs diff=lfs merge=lfs -text
+assets/final[[:space:]]logo.png filter=lfs diff=lfs merge=lfs -text
