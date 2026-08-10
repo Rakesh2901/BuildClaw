@@ -17,6 +17,10 @@ result, a per-class summary, and a **downloadable CSV** of all detections.
 - **Detectors + a classifier** — four YOLO detectors draw boxes; the vehicle
   CNN labels the whole frame with a banner.
 
+# Traffic Violation Detection System (TVDS)
+
+🚀 **Live Demo:**[https://huggingface.co/spaces/Rakesh1820/TVDS]
+
 ## Models
 
 | # | Model | Framework | Weights | Output |
