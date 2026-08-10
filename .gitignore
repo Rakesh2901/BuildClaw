@@ -1,0 +1,15 @@
+.VSvenv
+.vscode
+__pycache__/
+*.pyc
+.venv/
+venv/
+env/
+.gradio/
+flagged/
+*.log
+.DS_Store
+.ipynb_checkpoints/
+
+# Auto-downloaded by Ultralytics at runtime
+yolo11m.pt
